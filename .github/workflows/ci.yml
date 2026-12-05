@@ -23,3 +23,11 @@ jobs:
       - run: cargo test --all-features
       - run: cargo test --no-default-features --features memory
       - run: cargo test --doc --all-features
+      - name: Real etcd regression
+        run: |
+          docker run -d --rm --name coord-etcd -p 127.0.0.1:2379:2379 quay.io/coreos/etcd:v3.5.21 /usr/local/bin/etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379
+          for attempt in {1..30}; do
+            if docker exec coord-etcd /usr/local/bin/etcdctl endpoint health; then break; fi
+            sleep 1
+          done
+          ETCD_TEST_ENDPOINT=http://127.0.0.1:2379 cargo test --all-features --test etcd_coord_test -- --ignored --test-threads=1

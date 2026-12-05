@@ -25,7 +25,7 @@ pub use runner::{Coordinator, TaskSlot};
 pub use traits::{DistributedLock, LockHandle, OccurrenceClaim};
 
 #[cfg(feature = "etcd")]
-pub use backend::etcd::{EtcdLockGuard, EtcdLockService, LockGuard, LockService};
+pub use backend::etcd::{EtcdLockGuard, EtcdLockService, LockGuard, LockService, PersistentKv};
 #[cfg(feature = "memory")]
 pub use backend::memory::{MemoryLockGuard, MemoryLockService};
 
@@ -37,7 +37,9 @@ pub mod prelude {
     pub use crate::traits::{DistributedLock, LockHandle, OccurrenceClaim};
 
     #[cfg(feature = "etcd")]
-    pub use crate::backend::etcd::{EtcdLockGuard, EtcdLockService, LockGuard, LockService};
+    pub use crate::backend::etcd::{
+        EtcdLockGuard, EtcdLockService, LockGuard, LockService, PersistentKv,
+    };
     #[cfg(feature = "memory")]
     pub use crate::backend::memory::{MemoryLockGuard, MemoryLockService};
 }

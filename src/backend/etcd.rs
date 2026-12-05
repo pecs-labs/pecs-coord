@@ -8,7 +8,7 @@
 //! - Authenticated `unlock` before best-effort `lease_revoke` (works cleanly on auth-enabled
 //!   etcd clusters even with `etcd-client 0.19` whose Lease interceptor omits the token).
 
-use crate::config::{connect_etcd, EtcdConfig, LockConfig};
+use crate::config::{connect_etcd, validate_resource_name, EtcdConfig, LockConfig};
 use crate::lease::LeaseValidity;
 use crate::traits::{DistributedLock, LockHandle, OccurrenceClaim};
 use crate::{CoordError, CoordResult};
@@ -127,6 +127,27 @@ impl EtcdLockService {
             }
         }
         unreachable!("the second attempt always returns")
+    }
+
+    /// 持久 KV 复用当前连接和认证刷新，但与锁/认领使用独立绝对命名空间。
+    /// 不受锁 enabled 开关影响。
+    pub fn persistent_kv(&self, prefix: impl Into<String>) -> CoordResult<PersistentKv> {
+        let prefix = prefix.into();
+        let Some(resource) = prefix.strip_prefix('/') else {
+            return Err(CoordError::config("persistent KV prefix must be absolute"));
+        };
+        validate_resource_name(resource)?;
+        let lock_prefix = self.config.prefix.trim_end_matches('/');
+        if prefix == lock_prefix
+            || prefix.starts_with(&format!("{lock_prefix}/"))
+            || lock_prefix.starts_with(&format!("{prefix}/"))
+        {
+            return Err(CoordError::config("persistent KV overlaps lock namespace"));
+        }
+        Ok(PersistentKv {
+            service: self.clone(),
+            prefix,
+        })
     }
 
     /// 原子认领指定资源 `resource`，并在 `retention_secs` 秒内保留该认领记录（用于定时任务时间桶去重或一次性事件防重）。
@@ -327,6 +348,96 @@ impl EtcdLockService {
         T: Send,
     {
         crate::runner::Coordinator::run_slot(self, slot, work).await
+    }
+}
+
+/// 持久 KV：无 TTL、无 lease、无本地回退。业务策略由调用者负责。
+#[derive(Clone)]
+pub struct PersistentKv {
+    service: EtcdLockService,
+    prefix: String,
+}
+
+impl PersistentKv {
+    fn key(&self, resource: &str) -> CoordResult<String> {
+        validate_resource_name(resource)?;
+        Ok(format!("{}/{resource}", self.prefix))
+    }
+
+    /// 线性一致读取，返回原始值和 mod_revision；不存在返回 None。
+    pub async fn read(&self, resource: &str) -> CoordResult<Option<(Vec<u8>, i64)>> {
+        let key = self.key(resource)?;
+        let rpc = Duration::from_millis(self.service.config.rpc_timeout_ms);
+        let response = self
+            .service
+            .authenticated(rpc, "persistent KV read", |mut client| {
+                let key = key.clone();
+                async move { client.get(key, Some(GetOptions::new())).await }
+            })
+            .await?;
+        Ok(response
+            .kvs()
+            .first()
+            .map(|kv| (kv.value().to_vec(), kv.mod_revision())))
+    }
+
+    /// revision=0 仅创建；Ok(false) 是确定的竞争失败。
+    /// RPC Err 可能已经提交，不得盲目重试或继续业务。
+    pub async fn compare_put(
+        &self,
+        resource: &str,
+        expected_revision: i64,
+        value: &[u8],
+    ) -> CoordResult<bool> {
+        if expected_revision < 0 {
+            return Err(CoordError::config("invalid persistent KV revision"));
+        }
+        let key = self.key(resource)?;
+        let rpc = Duration::from_millis(self.service.config.rpc_timeout_ms);
+        let response = self
+            .service
+            .authenticated(rpc, "persistent KV compare put", |mut client| {
+                let key = key.clone();
+                let value = value.to_vec();
+                async move {
+                    let txn = Txn::new()
+                        .when(vec![Compare::mod_revision(
+                            key.clone(),
+                            etcd_client::CompareOp::Equal,
+                            expected_revision,
+                        )])
+                        .and_then(vec![TxnOp::put(key, value, None)]);
+                    client.txn(txn).await
+                }
+            })
+            .await?;
+        Ok(response.succeeded())
+    }
+
+    /// 仅删除指定正 revision 的现存 Key。
+    pub async fn compare_delete(&self, resource: &str, expected_revision: i64) -> CoordResult<bool> {
+        if expected_revision <= 0 {
+            return Err(CoordError::config("invalid persistent KV delete revision"));
+        }
+        let key = self.key(resource)?;
+        let rpc = Duration::from_millis(self.service.config.rpc_timeout_ms);
+        let response = self
+            .service
+            .authenticated(rpc, "persistent KV compare delete", |mut client| {
+                let key = key.clone();
+                async move {
+                    let txn = Txn::new()
+                        .when(vec![Compare::mod_revision(
+                            key.clone(),
+                            etcd_client::CompareOp::Equal,
+                            expected_revision,
+                        )])
+                        .and_then(vec![TxnOp::delete(key, None)]);
+                    client.txn(txn).await
+                }
+            })
+            .await?;
+        Ok(response.succeeded())
     }
 }
 

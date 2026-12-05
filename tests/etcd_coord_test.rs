@@ -85,3 +85,56 @@ async fn occurrence_claim_is_atomic_and_expires() {
     assert!(!second.claim_once("runs/task/1", 3).await.unwrap());
     assert!(second.claim_once("runs/task/2", 3).await.unwrap());
 }
+
+#[test]
+fn persistent_namespace_isolated_from_lock_paths() {
+    let locks = LockService::new(EtcdConfig::default(), LockConfig::enabled("/app/locks")).unwrap();
+    for invalid in [
+        "relative",
+        "/",
+        "/app",
+        "/app/locks",
+        "/app/locks/a",
+        "/a/../b",
+    ] {
+        assert!(locks.persistent_kv(invalid).is_err(), "{invalid}");
+    }
+    assert!(locks.persistent_kv("/app/kv").is_ok());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated etcd; set ETCD_TEST_ENDPOINT"]
+async fn persistent_cas_across_replicas_and_safe_delete() {
+    let path = prefix();
+    let first = service(format!("{path}/locks"));
+    let second = LockService::new(
+        connection(),
+        LockConfig {
+            prefix: format!("{path}/locks"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a = first.persistent_kv(format!("{path}/kv")).unwrap();
+    let b = second.persistent_kv(format!("{path}/kv")).unwrap();
+    assert!(a.read("counter").await.unwrap().is_none());
+    let (x, y) = tokio::join!(
+        a.compare_put("counter", 0, b"1"),
+        b.compare_put("counter", 0, b"2"),
+    );
+    assert_ne!(x.unwrap(), y.unwrap());
+    let (_, revision) = a.read("counter").await.unwrap().unwrap();
+    let (x, y) = tokio::join!(
+        a.compare_put("counter", revision, b"3"),
+        b.compare_put("counter", revision, b"4"),
+    );
+    assert_ne!(x.unwrap(), y.unwrap());
+    let (value, current) = b.read("counter").await.unwrap().unwrap();
+    assert!(current > revision);
+    assert!(value == b"3" || value == b"4");
+    assert!(!a.compare_delete("counter", revision).await.unwrap());
+    assert!(a.compare_delete("counter", 0).await.is_err());
+    assert!(b.compare_delete("counter", current).await.unwrap());
+    assert!(a.read("counter").await.unwrap().is_none());
+    assert!(a.read("../locks").await.is_err());
+}

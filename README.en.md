@@ -61,6 +61,10 @@ if coord.claim_once("runs/daily-report/2026-11-21", 300).await? {
 # }
 ```
 
+### 3. Persistent KV and CAS
+
+Use `coord.persistent_kv("/myapp/prod/kv")?` with a separate absolute namespace. The handle shares connection, timeout and authentication refresh even when locking is disabled. `read` returns bytes and mod_revision; `compare_put` uses revision 0 for create-only; `compare_delete` requires a positive revision. No lease, TTL or local fallback. A definite comparison failure returns false; RPC errors may be ambiguous. Callers must not blindly retry or proceed. Business counters and reconciliation remain outside the library.
+
 ## Feature Flags
 
 | Feature | Default | Description |

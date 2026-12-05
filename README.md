@@ -66,6 +66,25 @@ if coord.claim_once("runs/daily-report/2026-11-21", 300).await? {
 # }
 ```
 
+### 3. 持久 KV 与 CAS
+
+```rust
+use pecs_coord::{EtcdConfig, LockConfig, LockService};
+
+# async fn demo() -> pecs_coord::CoordResult<()> {
+let coord = LockService::new(EtcdConfig::default(), LockConfig::default())?;
+let kv = coord.persistent_kv("/myapp/prod/kv")?;
+let previous = kv.read("counter").await?;
+let revision = previous.as_ref().map_or(0, |(_, revision)| *revision);
+if kv.compare_put("counter", revision, b"new-value").await? {
+    // 成功；业务自行决定如何计算新值
+}
+# Ok(())
+# }
+```
+
+持久 KV 与锁/认领命名空间隔离；可在锁关闭时使用，复用连接、超时与认证刷新。读取线性一致，revision=0 仅创建；条件删除仅接受正 revision。无 TTL、无内存回退。确定的 CAS 冲突返回 false，RPC 错误可能已提交，不得盲目重试或继续业务。业务计数、重试预算和校准策略由调用者负责。
+
 ## 特性开关 (Feature Flags)
 
 | Feature | 默认开启 | 说明 |
