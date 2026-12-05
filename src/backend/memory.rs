@@ -156,14 +156,8 @@ impl MemoryLockService {
         Fut: std::future::Future<Output = T> + Send,
         T: Send,
     {
-        crate::runner::Coordinator::run_locked(
-            self,
-            resource,
-            acquire_timeout,
-            exec_timeout,
-            work,
-        )
-        .await
+        crate::runner::Coordinator::run_locked(self, resource, acquire_timeout, exec_timeout, work)
+            .await
     }
 
     /// 执行分布式定时任务时间槽（无需显式导入 [`crate::Coordinator`] Trait 即可直接调用）。

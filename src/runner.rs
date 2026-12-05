@@ -77,7 +77,9 @@ impl TaskSlot {
     #[inline]
     pub fn slot_of(unix_secs: i64, cadence_secs: u64) -> CoordResult<i64> {
         if cadence_secs == 0 {
-            return Err(CoordError::config("scheduled cadence_secs must be positive"));
+            return Err(CoordError::config(
+                "scheduled cadence_secs must be positive",
+            ));
         }
         Ok(unix_secs.div_euclid(cadence_secs as i64))
     }

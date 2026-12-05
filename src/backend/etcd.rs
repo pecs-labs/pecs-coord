@@ -327,14 +327,8 @@ impl EtcdLockService {
         Fut: std::future::Future<Output = T> + Send,
         T: Send,
     {
-        crate::runner::Coordinator::run_locked(
-            self,
-            resource,
-            acquire_timeout,
-            exec_timeout,
-            work,
-        )
-        .await
+        crate::runner::Coordinator::run_locked(self, resource, acquire_timeout, exec_timeout, work)
+            .await
     }
 
     /// 执行分布式定时任务时间槽（无需显式导入 [`crate::Coordinator`] Trait 即可直接调用）。
@@ -415,7 +409,11 @@ impl PersistentKv {
     }
 
     /// 仅删除指定正 revision 的现存 Key。
-    pub async fn compare_delete(&self, resource: &str, expected_revision: i64) -> CoordResult<bool> {
+    pub async fn compare_delete(
+        &self,
+        resource: &str,
+        expected_revision: i64,
+    ) -> CoordResult<bool> {
         if expected_revision <= 0 {
             return Err(CoordError::config("invalid persistent KV delete revision"));
         }
