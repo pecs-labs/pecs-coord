@@ -73,6 +73,44 @@ async fn lock_contention_renewal_drop_cancel_and_fencing() {
 
 #[tokio::test]
 #[ignore = "requires isolated etcd; set ETCD_TEST_ENDPOINT"]
+async fn revoked_lease_cancels_running_work() {
+    let prefix = prefix();
+    let locks = service(prefix.clone());
+    let guard = locks.acquire("video/project").await.unwrap();
+    let token = guard.fencing_token();
+    let mut client = etcd_client::Client::connect(connection().endpoints(), None)
+        .await
+        .unwrap();
+    let keys = client
+        .get(
+            prefix + "/",
+            Some(etcd_client::GetOptions::new().with_prefix()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(keys.kvs().len(), 1);
+    let lease = keys.kvs()[0].lease();
+    assert_ne!(lease, 0);
+
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (result, _) = tokio::join!(
+        guard.run_timeout(Duration::from_secs(8), async {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }),
+        async {
+            running.await.unwrap();
+            client.lease_revoke(lease).await.unwrap();
+        }
+    );
+    assert!(matches!(result, Err(CoordError::Lost(_))));
+    let replacement = locks.acquire("video/project").await.unwrap();
+    assert!(replacement.fencing_token() > token);
+    replacement.release().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated etcd; set ETCD_TEST_ENDPOINT"]
 async fn occurrence_claim_is_atomic_and_expires() {
     let prefix = prefix();
     let first = service(prefix.clone());
