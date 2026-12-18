@@ -62,8 +62,17 @@ impl EtcdLockService {
     }
 
     fn is_auth_expired(error: &etcd_client::Error) -> bool {
-        // gRPC UNAUTHENTICATED = 16. PermissionDenied is not a token expiry.
-        matches!(error, etcd_client::Error::GRpcStatus(status) if status.code() as i32 == 16)
+        matches!(
+            error,
+            etcd_client::Error::GRpcStatus(status)
+                if Self::is_auth_expired_status(status.code() as i32, status.message())
+        )
+    }
+
+    fn is_auth_expired_status(code: i32, message: &str) -> bool {
+        // gRPC UNAUTHENTICATED = 16; etcd v3 某些场景返回 Unknown(2) 并携带 "etcdserver: invalid auth token"。
+        // PermissionDenied(7) 表示权限不足而非 token 过期，不能盲目刷新。
+        code == 16 || (code != 7 && message.contains("invalid auth token"))
     }
 
     async fn connected_client(&self) -> CoordResult<Client> {
@@ -694,4 +703,25 @@ fn spawn_lease(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EtcdLockService;
+
+    #[test]
+    fn detects_etcd_invalid_auth_token_on_unknown_and_unauthenticated() {
+        assert!(EtcdLockService::is_auth_expired_status(
+            2,
+            "etcdserver: invalid auth token"
+        ));
+        assert!(EtcdLockService::is_auth_expired_status(
+            16,
+            "token expired"
+        ));
+        assert!(!EtcdLockService::is_auth_expired_status(
+            7,
+            "etcdserver: invalid auth token"
+        ));
+    }
 }
