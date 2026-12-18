@@ -47,6 +47,12 @@ pub trait DistributedLock: Send + Sync {
         resource: &str,
         wait_timeout: Duration,
     ) -> CoordResult<Box<dyn LockHandle>>;
+
+    /// 尝试立即获取分布式互斥锁（无长时间阻塞等待）。
+    ///
+    /// 若锁当前正被其他持有者占用（正常锁竞争），返回 `Ok(None)`；
+    /// 仅在配置、连接、认证、租约或后端驱动异常时返回 `Err(CoordError)`。
+    async fn try_acquire(&self, resource: &str) -> CoordResult<Option<Box<dyn LockHandle>>>;
 }
 
 /// Pluggable SPI for atomic, bounded-retention occurrence deduplication.

@@ -96,6 +96,30 @@ impl MemoryLockService {
         .await
     }
 
+    fn lock_entry(&self, resource: &str) -> CoordResult<(String, Arc<Semaphore>)> {
+        let key = self.config.resource_key(resource)?;
+        let mut map = self.inner.locks.lock().unwrap();
+        // 自动清理无人持有且无排队者的空闲信号量，防止海量动态资源 ID 导致内存增长
+        if map.len() >= 1024 && !map.contains_key(&key) {
+            map.retain(|_, s| Arc::strong_count(s) > 1 || s.available_permits() == 0);
+        }
+        let sem = map
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone();
+        Ok((key, sem))
+    }
+
+    fn make_guard(&self, key: String, permit: OwnedSemaphorePermit) -> MemoryLockGuard {
+        let token = self.inner.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        MemoryLockGuard {
+            resource: key,
+            permit: Mutex::new(Some(permit)),
+            lost: CancellationToken::new(),
+            token,
+        }
+    }
+
     /// 使用本次调用显式指定的排队等待预算获取互斥锁。
     ///
     /// # 参数说明 (Arguments)
@@ -109,28 +133,24 @@ impl MemoryLockService {
         if wait_timeout.is_zero() {
             return Err(CoordError::config("lock wait timeout must be positive"));
         }
-        let key = self.config.resource_key(resource)?;
-        let sem = {
-            let mut map = self.inner.locks.lock().unwrap();
-            // 自动清理无人持有且无排队者的空闲信号量，防止海量动态资源 ID 导致内存增长
-            if map.len() >= 1024 && !map.contains_key(&key) {
-                map.retain(|_, s| Arc::strong_count(s) > 1 || s.available_permits() == 0);
-            }
-            map.entry(key.clone())
-                .or_insert_with(|| Arc::new(Semaphore::new(1)))
-                .clone()
-        };
+        let (key, sem) = self.lock_entry(resource)?;
         let permit = tokio::time::timeout(wait_timeout, sem.acquire_owned())
             .await
             .map_err(|_| CoordError::timeout("lock acquisition"))?
             .map_err(|_| CoordError::driver("memory semaphore closed"))?;
-        let token = self.inner.revision.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(MemoryLockGuard {
-            resource: key,
-            permit: Mutex::new(Some(permit)),
-            lost: CancellationToken::new(),
-            token,
-        })
+        Ok(self.make_guard(key, permit))
+    }
+
+    /// 尝试非阻塞获取互斥锁；若当前已被占用则返回 `Ok(None)`。
+    pub async fn try_acquire(&self, resource: &str) -> CoordResult<Option<MemoryLockGuard>> {
+        let (key, sem) = self.lock_entry(resource)?;
+        match sem.try_acquire_owned() {
+            Ok(permit) => Ok(Some(self.make_guard(key, permit))),
+            Err(tokio::sync::TryAcquireError::NoPermits) => Ok(None),
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                Err(CoordError::driver("memory semaphore closed"))
+            }
+        }
     }
 
     /// 获取当前锁服务的配置引用。
@@ -284,6 +304,12 @@ impl DistributedLock for MemoryLockService {
     ) -> CoordResult<Box<dyn LockHandle>> {
         let guard = MemoryLockService::acquire_with_timeout(self, resource, wait_timeout).await?;
         Ok(Box::new(guard))
+    }
+
+    async fn try_acquire(&self, resource: &str) -> CoordResult<Option<Box<dyn LockHandle>>> {
+        Ok(MemoryLockService::try_acquire(self, resource)
+            .await?
+            .map(|guard| Box::new(guard) as Box<dyn LockHandle>))
     }
 }
 

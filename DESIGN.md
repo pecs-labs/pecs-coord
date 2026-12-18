@@ -39,10 +39,13 @@
 
 ## 3. etcd 后端协议规范 (`src/backend/etcd.rs`)
 
-1. **锁获取与验证**：
+1. **锁获取与探锁 (`acquire_with_timeout` / `try_acquire`)**：
    - 先 `lease_grant` 并立即启动后台 `spawn_lease` 保活任务（在第一个可取消的 `.await` 之前创建 Guard，避免取消泄漏租约）；
-   - 通过 `v3lockpb.Lock/Lock` 竞争互斥锁，再用 `KV/Range` 校验 `kv.lease() == lease_id` 并提取 `create_revision` 作为 fencing token。
-2. **认证 Token 自动续签**：
+   - 通过 `v3lockpb.Lock/Lock` 竞争互斥锁，再用 `KV/Range` 校验 `kv.lease() == lease_id` 并提取 `create_revision` 作为 fencing token；
+   - `try_acquire` 先以线性一致前缀读检查 `{prefix}/{resource}/` 是否存在持锁或排队 key，已被占用时直接返回 `Ok(None)`，避免无谓创建 lease 与阻塞等待。
+2. **错误分类与连接恢复**：
+   - `CoordError` 明确区分 `Config`、`Connection`（`TransportError` / `IoError` / `Unavailable`，并清理缓存 `Client` 以便下次重连）、`Auth`（`Unauthenticated` / `PermissionDenied` / auth failed）、`Lease` / `Lost`（租约异常与失锁）、`Driver` 与 `Timeout`（其中 `is_lock_contention_timeout()` 区分锁竞争等待超时与后端 RPC 超时）。
+3. **认证 Token 自动续签**：
    - 仅当 `user` 非空白且 `password` 非空时启用 etcd 密码认证（`EtcdConfig::has_auth_credentials()`）；
    - 遇到 gRPC `UNAUTHENTICATED (code 16)` 时通过 `auth_epoch` 串行防风暴刷新一次 token 并重试（`PermissionDenied` 不触发刷新）。
 3. **释放顺序（`unlock` 优先于 `lease_revoke`）**：

@@ -7,9 +7,17 @@ pub enum CoordError {
     #[error("coordination config error: {0}")]
     Config(String),
 
-    /// Failed to establish or authenticate a backend connection.
+    /// Failed to establish or communicate over a backend connection.
     #[error("coordination connection error: {0}")]
     Connection(String),
+
+    /// Backend rejected credentials, token, or permissions.
+    #[error("coordination auth error: {0}")]
+    Auth(String),
+
+    /// Backend lease operation failed or lease is missing/invalid.
+    #[error("coordination lease error: {0}")]
+    Lease(String),
 
     /// Operation exceeded its configured RPC or wait timeout budget.
     #[error("coordination timeout: {0}")]
@@ -35,6 +43,14 @@ impl CoordError {
 
     pub fn connection(msg: impl Into<String>) -> Self {
         Self::Connection(msg.into())
+    }
+
+    pub fn auth(msg: impl Into<String>) -> Self {
+        Self::Auth(msg.into())
+    }
+
+    pub fn lease(msg: impl Into<String>) -> Self {
+        Self::Lease(msg.into())
     }
 
     pub fn timeout(msg: impl Into<String>) -> Self {
@@ -71,10 +87,28 @@ impl CoordError {
         matches!(self, Self::Config(_))
     }
 
-    /// 是否为后端连接/认证错误 (`CoordError::Connection`)
+    /// 是否为后端连接错误 (`CoordError::Connection`)
     #[inline]
     pub fn is_connection(&self) -> bool {
         matches!(self, Self::Connection(_))
+    }
+
+    /// 是否为后端认证或权限错误 (`CoordError::Auth`)
+    #[inline]
+    pub fn is_auth(&self) -> bool {
+        matches!(self, Self::Auth(_))
+    }
+
+    /// 是否为租约异常或所有权丢失 (`CoordError::Lease` / `CoordError::Lost`)
+    #[inline]
+    pub fn is_lease(&self) -> bool {
+        matches!(self, Self::Lease(_) | Self::Lost(_))
+    }
+
+    /// 是否为因正常锁竞争导致的等待超时（区别于连接或 RPC 超时）
+    #[inline]
+    pub fn is_lock_contention_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(msg) if msg == "lock acquisition")
     }
 }
 

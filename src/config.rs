@@ -271,5 +271,5 @@ pub(crate) async fn connect_etcd(config: &EtcdConfig) -> CoordResult<etcd_client
     )
     .await
     .map_err(|_| CoordError::timeout("etcd connect"))?
-    .map_err(|e| CoordError::connection(e.to_string()))
+    .map_err(|e| crate::backend::etcd::classify_etcd_connect_error(&e))
 }

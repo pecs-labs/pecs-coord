@@ -151,10 +151,21 @@ async fn guard_run_aborts_immediately_on_mid_flight_lease_loss_and_timeout() {
     // 2. Execution timeout aborts `guard.run_timeout(...)` and works on `dyn LockHandle`
     let dyn_locks: Arc<dyn DistributedLock> = Arc::new(locks);
     let dyn_guard = dyn_locks.acquire("jobs/long-task").await.unwrap();
+    assert!(dyn_locks
+        .try_acquire("jobs/long-task")
+        .await
+        .unwrap()
+        .is_none());
     let timeout_err = dyn_guard
         .run_timeout(Duration::from_millis(20), std::future::pending::<()>())
         .await
         .expect_err("must time out");
     assert!(timeout_err.is_timeout());
     dyn_guard.release().await.unwrap();
+    let reacquired = dyn_locks
+        .try_acquire("jobs/long-task")
+        .await
+        .unwrap()
+        .unwrap();
+    reacquired.release().await.unwrap();
 }

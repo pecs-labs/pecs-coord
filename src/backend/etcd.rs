@@ -25,6 +25,10 @@ pub type LockService = EtcdLockService;
 /// Type alias for ergonomic usage when etcd is the primary coordination backend.
 pub type LockGuard = EtcdLockGuard;
 
+pub(crate) fn classify_etcd_connect_error(error: &etcd_client::Error) -> CoordError {
+    EtcdLockService::classify_error(error, "etcd connect")
+}
+
 /// Lease-backed distributed lock and occurrence claim service backed by etcd v3.
 #[derive(Clone)]
 pub struct EtcdLockService {
@@ -75,6 +79,57 @@ impl EtcdLockService {
         code == 16 || (code != 7 && message.contains("invalid auth token"))
     }
 
+    fn classify_error(error: &etcd_client::Error, op: &str) -> CoordError {
+        match error {
+            etcd_client::Error::InvalidArgs(_)
+            | etcd_client::Error::InvalidUri(_)
+            | etcd_client::Error::InvalidMetadataValue(_) => {
+                CoordError::config(format!("{op}: {error}"))
+            }
+            etcd_client::Error::TransportError(_)
+            | etcd_client::Error::IoError(_)
+            | etcd_client::Error::EndpointError(_)
+            | etcd_client::Error::EndpointsNotManaged => {
+                CoordError::connection(format!("{op}: {error}"))
+            }
+            etcd_client::Error::LeaseKeepAliveError(_) => {
+                CoordError::lease(format!("{op}: {error}"))
+            }
+            etcd_client::Error::GRpcStatus(status) => {
+                Self::classify_grpc_status(status.code() as i32, status.message(), op, status)
+            }
+            _ => CoordError::driver(format!("{op}: {error}")),
+        }
+    }
+
+    fn classify_grpc_status(
+        code: i32,
+        msg: &str,
+        op: &str,
+        detail: impl std::fmt::Display,
+    ) -> CoordError {
+        if code == 16
+            || code == 7
+            || Self::is_auth_expired_status(code, msg)
+            || msg.contains("authentication failed")
+            || msg.contains("invalid auth")
+        {
+            CoordError::auth(format!("{op}: {detail}"))
+        } else if code == 14 {
+            CoordError::connection(format!("{op}: {detail}"))
+        } else if code == 4 {
+            CoordError::timeout(format!("{op}: {detail}"))
+        } else if matches!(code, 3 | 5 | 9) && msg.to_ascii_lowercase().contains("lease") {
+            CoordError::lease(format!("{op}: {detail}"))
+        } else {
+            CoordError::driver(format!("{op}: {detail}"))
+        }
+    }
+
+    async fn clear_cached_client(&self) {
+        *self.client.lock().await = None;
+    }
+
     async fn connected_client(&self) -> CoordResult<Client> {
         let mut connection = self.connection.clone();
         connection.timeout = (self.config.rpc_timeout_ms / 1000).max(1);
@@ -95,13 +150,11 @@ impl EtcdLockService {
             .await
             .map_err(|_| CoordError::timeout("etcd authentication refresh timeout"))
             .and_then(|r| {
-                r.map_err(|error| {
-                    CoordError::connection(format!("etcd authentication refresh failed: {error}"))
-                })
+                r.map_err(|error| Self::classify_error(&error, "etcd authentication refresh"))
             });
         if res.is_err() {
             // 若旧连接或会话已彻底失效，清空缓存客户端以便下次调用重新建立连接与认证
-            *self.client.lock().await = None;
+            self.clear_cached_client().await;
         }
         res?;
         self.auth_epoch.fetch_add(1, Ordering::Release);
@@ -131,7 +184,13 @@ impl EtcdLockService {
                 {
                     self.refresh_auth(epoch, rpc).await?;
                 }
-                Ok(Err(error)) => return Err(CoordError::driver(error.to_string())),
+                Ok(Err(error)) => {
+                    let mapped = Self::classify_error(&error, timeout_label);
+                    if mapped.is_connection() {
+                        self.clear_cached_client().await;
+                    }
+                    return Err(mapped);
+                }
                 Err(_) => return Err(CoordError::timeout(timeout_label)),
             }
         }
@@ -280,9 +339,15 @@ impl EtcdLockService {
                     refreshed
                         .lock(name, Some(LockOptions::new().with_lease(lease_id)))
                         .await
-                        .map_err(|e| CoordError::driver(e.to_string()))?
+                        .map_err(|e| Self::classify_error(&e, "lock acquisition"))?
                 }
-                Err(error) => return Err(CoordError::driver(error.to_string())),
+                Err(error) => {
+                    let mapped = Self::classify_error(&error, "lock acquisition");
+                    if mapped.is_connection() {
+                        self.clear_cached_client().await;
+                    }
+                    return Err(mapped);
+                }
             };
             let key = response.key().to_vec();
             *lock_key.lock().unwrap() = key.clone();
@@ -311,6 +376,44 @@ impl EtcdLockService {
             return Err(CoordError::lost("lock lease lost"));
         }
         Ok(guard)
+    }
+
+    /// 尝试立即获取分布式互斥锁（无长时间阻塞排队）。
+    ///
+    /// 先以线性一致前缀读检查 `{prefix}/{resource}/` 下是否已存在持锁或排队 key；
+    /// 若已有占用直接返回 `Ok(None)`（避免无谓创建 lease 与等待），否则尝试短时加锁；
+    /// 若瞬时竞争失败则返回 `Ok(None)`，仅在连接、认证、配置或租约异常时返回 `Err`。
+    pub async fn try_acquire(&self, resource: &str) -> CoordResult<Option<EtcdLockGuard>> {
+        let name = self.config.resource_key(resource)?;
+        let rpc = Duration::from_millis(self.config.rpc_timeout_ms);
+        let prefix = format!("{name}/");
+        let existing = self
+            .authenticated(rpc, "lock contention probe", |mut client| {
+                let prefix = prefix.clone();
+                async move {
+                    client
+                        .get(
+                            prefix,
+                            Some(
+                                GetOptions::new()
+                                    .with_prefix()
+                                    .with_keys_only()
+                                    .with_limit(1),
+                            ),
+                        )
+                        .await
+                }
+            })
+            .await?;
+        if !existing.kvs().is_empty() {
+            return Ok(None);
+        }
+        let probe_wait = Duration::from_millis(self.config.rpc_timeout_ms.clamp(100, 500));
+        match self.acquire_with_timeout(resource, probe_wait).await {
+            Ok(guard) => Ok(Some(guard)),
+            Err(err) if err.is_lock_contention_timeout() => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// 获取当前锁服务的配置引用。
@@ -579,6 +682,12 @@ impl DistributedLock for EtcdLockService {
         let guard = EtcdLockService::acquire_with_timeout(self, resource, wait_timeout).await?;
         Ok(Box::new(guard))
     }
+
+    async fn try_acquire(&self, resource: &str) -> CoordResult<Option<Box<dyn LockHandle>>> {
+        Ok(EtcdLockService::try_acquire(self, resource)
+            .await?
+            .map(|guard| Box::new(guard) as Box<dyn LockHandle>))
+    }
 }
 
 #[async_trait]
@@ -607,7 +716,7 @@ fn spawn_lease(
                 tokio::time::timeout_at(setup_deadline, client.lease_keep_alive(id))
                     .await
                     .map_err(|_| CoordError::timeout("lock keepalive setup"))?
-                    .map_err(|e| CoordError::driver(e.to_string()))?;
+                    .map_err(|e| EtcdLockService::classify_error(&e, "lock keepalive setup"))?;
             // etcd-client consumes the first KeepAlive confirmation during setup.
             validity.confirm(setup_sent, ttl)?;
             let mut interval = tokio::time::interval(Duration::from_secs((ttl / 3).max(1) as u64));
@@ -624,12 +733,12 @@ fn spawn_lease(
                     }
                     reply = stream.message() => {
                         let reply = reply
-                            .map_err(|e| CoordError::driver(e.to_string()))?
+                            .map_err(|e| EtcdLockService::classify_error(&e, "lock renewal stream"))?
                             .filter(|r| r.id() == id && r.ttl() > 0)
                             .ok_or_else(|| CoordError::lost("lock lease expired"))?;
                         let sent = pending
                             .take()
-                            .ok_or_else(|| CoordError::driver("unexpected lock renewal acknowledgement"))?;
+                            .ok_or_else(|| CoordError::lease("unexpected lock renewal acknowledgement"))?;
                         validity.confirm(sent, reply.ttl())?;
                     }
                     _ = interval.tick(), if pending.is_none() => {
@@ -640,7 +749,7 @@ fn spawn_lease(
                         )
                         .await
                         .map_err(|_| CoordError::timeout("lock renewal"))?
-                        .map_err(|e| CoordError::driver(e.to_string()))?;
+                        .map_err(|e| EtcdLockService::classify_error(&e, "lock renewal"))?;
                         pending = Some(sent);
                     }
                 }
@@ -672,7 +781,9 @@ fn spawn_lease(
         let revoke_res = tokio::time::timeout(rpc, client.lease_revoke(id))
             .await
             .map_err(|_| CoordError::timeout("lock release"))
-            .and_then(|result| result.map_err(|e| CoordError::driver(e.to_string())));
+            .and_then(|result| {
+                result.map_err(|e| EtcdLockService::classify_error(&e, "lock release"))
+            });
 
         match (unlock_res, revoke_res) {
             (Ok(_), Ok(_)) => Ok(()),
@@ -708,6 +819,7 @@ fn spawn_lease(
 #[cfg(test)]
 mod tests {
     use super::EtcdLockService;
+    use crate::CoordError;
 
     #[test]
     fn detects_etcd_invalid_auth_token_on_unknown_and_unauthenticated() {
@@ -715,13 +827,62 @@ mod tests {
             2,
             "etcdserver: invalid auth token"
         ));
-        assert!(EtcdLockService::is_auth_expired_status(
-            16,
-            "token expired"
-        ));
+        assert!(EtcdLockService::is_auth_expired_status(16, "token expired"));
         assert!(!EtcdLockService::is_auth_expired_status(
             7,
             "etcdserver: invalid auth token"
         ));
+    }
+
+    #[test]
+    fn classifies_etcd_errors_by_category() {
+        let auth =
+            EtcdLockService::classify_grpc_status(16, "bad token", "lock", "unauthenticated");
+        assert!(auth.is_auth());
+
+        let perm =
+            EtcdLockService::classify_grpc_status(7, "no access", "lock", "permission denied");
+        assert!(perm.is_auth());
+
+        let conn = EtcdLockService::classify_grpc_status(14, "dns failed", "lock", "unavailable");
+        assert!(conn.is_connection());
+
+        let io_conn = EtcdLockService::classify_error(
+            &etcd_client::Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )),
+            "lock",
+        );
+        assert!(io_conn.is_connection());
+
+        let lease = EtcdLockService::classify_grpc_status(
+            5,
+            "requested lease not found",
+            "lock",
+            "not found",
+        );
+        assert!(lease.is_lease());
+
+        let keepalive_lease = EtcdLockService::classify_error(
+            &etcd_client::Error::LeaseKeepAliveError("stream dropped".into()),
+            "lock",
+        );
+        assert!(keepalive_lease.is_lease());
+
+        let rpc_timeout =
+            EtcdLockService::classify_grpc_status(4, "rpc deadline", "lock", "deadline exceeded");
+        assert!(rpc_timeout.is_timeout());
+        assert!(!rpc_timeout.is_lock_contention_timeout());
+
+        let cfg = EtcdLockService::classify_error(
+            &etcd_client::Error::InvalidArgs("bad key".into()),
+            "lock",
+        );
+        assert!(cfg.is_config());
+
+        let contention = CoordError::timeout("lock acquisition");
+        assert!(contention.is_timeout());
+        assert!(contention.is_lock_contention_timeout());
     }
 }
